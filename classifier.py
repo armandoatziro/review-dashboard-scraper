@@ -2,6 +2,10 @@
 
 Fallback chain: OpenRouter (Claude Haiku) → Groq (gpt-oss-20b)
 
+Each provider retries transient failures (429/5xx/timeouts) with backoff, honouring
+Retry-After. Auth/billing failures (401/402/403) are treated as terminal: the provider
+is skipped for the rest of the run instead of failing once per batch.
+
 Usage:
     # Normal mode (called by pipeline.py — classifies new unclassified reviews)
     from classifier import classify_pending
@@ -15,9 +19,10 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import random
 import sys
 import time
-from typing import Any, Optional
+from typing import Any, NamedTuple, Optional
 
 import requests
 
@@ -46,16 +51,18 @@ Rules:
 - If category confidence < 0.60, use "Other"
 - Return ONLY valid JSON — no markdown, no explanation
 
-Return a JSON array:
-[
-  {
-    "review_id": <integer>,
-    "sentiment": "positive|negative|neutral",
-    "sentiment_confidence": <0.0-1.0>,
-    "review_category": "<category name>",
-    "category_confidence": <0.0-1.0>
-  }
-]"""
+Return a JSON object containing a "results" array — one entry per review:
+{
+  "results": [
+    {
+      "review_id": <integer>,
+      "sentiment": "positive|negative|neutral",
+      "sentiment_confidence": <0.0-1.0>,
+      "review_category": "<category name>",
+      "category_confidence": <0.0-1.0>
+    }
+  ]
+}"""
 
 
 def _build_user_message(batch: list[dict[str, Any]]) -> str:
@@ -73,13 +80,50 @@ OPENROUTER_MODEL = "anthropic/claude-haiku-4.5"
 GROQ_MODEL = "openai/gpt-oss-20b"
 
 
+# ── Retry policy ──────────────────────────────────────────────────────────────
+
+_REQUEST_TIMEOUT = 60          # seconds per HTTP request
+_MAX_TOKENS = 4096             # generous — a 10-review batch plus any reasoning tokens
+_MAX_ATTEMPTS = 3              # initial call + 2 retries
+_BACKOFF_BASE = 2.0            # 2s, 4s … before jitter
+_MAX_RETRY_WAIT = 30.0         # ceiling on any single wait, incl. a provider's Retry-After
+_RETRY_BUDGET_SECONDS = 600.0  # run-wide ceiling on time spent sleeping between retries
+
+# Transient — worth retrying.
+_RETRY_STATUSES = {408, 409, 425, 429, 500, 502, 503, 504}
+# Auth/billing — will not heal mid-run, so retrying only burns time.
+_PERMANENT_STATUSES = {401, 402, 403}
+
+# Providers that returned a _PERMANENT_STATUSES code this run → label: reason.
+# Reset per classify_pending() call so a top-up is picked up on the next round.
+_dead_providers: dict[str, str] = {}
+
+# Seconds already spent sleeping between retries this run, against _RETRY_BUDGET_SECONDS.
+_retry_spent = 0.0
+
+
+def _reset_run_state() -> None:
+    """Clear per-run provider state. Called at the top of classify_pending()."""
+    global _retry_spent
+    _dead_providers.clear()
+    _retry_spent = 0.0
+
+
 # ── Provider implementations ──────────────────────────────────────────────────
 
+class _ProviderResult(NamedTuple):
+    """Outcome of one provider call.
+
+    permanent=True means auth/billing failed — the caller should stop calling this
+    provider for the rest of the run rather than repeating the failure per batch.
+    """
+    content: Optional[str]
+    error: Optional[str]
+    permanent: bool = False
+
+
 def _short_error(exc: Exception) -> str:
-    """Stable, log-friendly reason used for aggregation (e.g. '401 Unauthorized')."""
-    resp = getattr(exc, "response", None)
-    if resp is not None:
-        return f"{resp.status_code} {(resp.reason or '').strip()}".strip()
+    """Stable, log-friendly reason for a network-level failure (used for aggregation)."""
     if isinstance(exc, requests.Timeout):
         return "timeout"
     if isinstance(exc, requests.ConnectionError):
@@ -87,11 +131,13 @@ def _short_error(exc: Exception) -> str:
     return type(exc).__name__
 
 
-def _error_body(exc: Exception) -> str:
-    """Extra detail from a provider's error response body, if any (for logs only)."""
-    resp = getattr(exc, "response", None)
-    if resp is None:
-        return ""
+def _status_reason(resp: requests.Response) -> str:
+    """Stable, log-friendly reason for an HTTP error (e.g. '429 Too Many Requests')."""
+    return f"{resp.status_code} {(resp.reason or '').strip()}".strip()
+
+
+def _response_detail(resp: requests.Response) -> str:
+    """Extra detail from a provider's error body, if any (for logs only)."""
     try:
         data = resp.json()
         detail = (data.get("error") or {}).get("message") or data.get("message") or ""
@@ -100,65 +146,162 @@ def _error_body(exc: Exception) -> str:
     return detail.strip()[:200]
 
 
-def _call_openrouter(messages: list[dict]) -> tuple[Optional[str], Optional[str]]:
-    """Returns (content, error_reason). On success error_reason is None."""
+def _retry_delay(resp: Optional[requests.Response], attempt: int) -> float:
+    """Seconds to wait before the next attempt.
+
+    Honours a provider's Retry-After header when it sends one, otherwise falls back
+    to jittered exponential backoff. Always capped at _MAX_RETRY_WAIT so a single
+    hostile header can't stall the run past the Action's job timeout.
+    """
+    if resp is not None:
+        header = resp.headers.get("Retry-After")
+        if header:
+            try:
+                return min(float(header), _MAX_RETRY_WAIT)
+            except ValueError:
+                pass  # HTTP-date form — fall through to backoff
+    return min(_BACKOFF_BASE ** attempt + random.uniform(0, 0.5), _MAX_RETRY_WAIT)
+
+
+def _sleep_for_retry(delay: float) -> bool:
+    """Sleep `delay` if the run's retry budget allows. Returns False if it doesn't."""
+    global _retry_spent
+    if _retry_spent + delay > _RETRY_BUDGET_SECONDS:
+        return False
+    time.sleep(delay)
+    _retry_spent += delay
+    return True
+
+
+def _post_chat(
+    label: str,
+    url: str,
+    api_key: str,
+    model: str,
+    messages: list[dict],
+    response_format: Optional[dict] = None,
+) -> _ProviderResult:
+    """POST an OpenAI-shaped chat completion, retrying transient failures."""
+    payload: dict[str, Any] = {
+        "model": model,
+        "messages": messages,
+        "temperature": 0.1,
+        "max_tokens": _MAX_TOKENS,
+    }
+    if response_format is not None:
+        payload["response_format"] = response_format
+
+    reason = "unknown error"
+
+    for attempt in range(1, _MAX_ATTEMPTS + 1):
+        try:
+            resp = requests.post(
+                url,
+                headers={
+                    "Authorization": f"Bearer {api_key}",
+                    "Content-Type": "application/json",
+                },
+                json=payload,
+                timeout=_REQUEST_TIMEOUT,
+            )
+        except Exception as exc:  # timeout, DNS, connection reset …
+            reason = _short_error(exc)
+            if attempt < _MAX_ATTEMPTS and _sleep_for_retry(_retry_delay(None, attempt)):
+                logger.warning("%s (%s) %s — retrying (attempt %d/%d)",
+                               label, model, reason, attempt + 1, _MAX_ATTEMPTS)
+                continue
+            logger.warning("%s (%s) failed: %s", label, model, reason)
+            return _ProviderResult(None, reason)
+
+        if resp.status_code in _PERMANENT_STATUSES:
+            reason = _status_reason(resp)
+            detail = _response_detail(resp)
+            logger.error(
+                "%s (%s) failed with %s%s — skipping this provider for the rest of the run",
+                label, model, reason, f" — {detail}" if detail else "",
+            )
+            return _ProviderResult(None, reason, permanent=True)
+
+        if resp.status_code in _RETRY_STATUSES:
+            reason = _status_reason(resp)
+            if attempt < _MAX_ATTEMPTS:
+                delay = _retry_delay(resp, attempt)
+                if _sleep_for_retry(delay):
+                    logger.warning("%s (%s) %s — retrying in %.1fs (attempt %d/%d)",
+                                   label, model, reason, delay, attempt + 1, _MAX_ATTEMPTS)
+                    continue
+                logger.warning("%s (%s) %s — retry budget exhausted for this run",
+                               label, model, reason)
+                return _ProviderResult(None, reason)
+            logger.warning("%s (%s) still failing after %d attempts: %s",
+                           label, model, _MAX_ATTEMPTS, reason)
+            return _ProviderResult(None, reason)
+
+        if not resp.ok:
+            reason = _status_reason(resp)
+            detail = _response_detail(resp)
+            logger.warning("%s (%s) failed: %s%s", label, model, reason,
+                           f" — {detail}" if detail else "")
+            return _ProviderResult(None, reason)
+
+        try:
+            return _ProviderResult(resp.json()["choices"][0]["message"]["content"], None)
+        except (ValueError, KeyError, IndexError, TypeError) as exc:
+            reason = f"malformed response ({type(exc).__name__})"
+            logger.warning("%s (%s): %s", label, model, reason)
+            return _ProviderResult(None, reason)
+
+    return _ProviderResult(None, reason)
+
+
+def _call_openrouter(messages: list[dict]) -> _ProviderResult:
     if not config.OPENROUTER_API_KEY:
-        return None, "OPENROUTER_API_KEY not configured"
-    try:
-        resp = requests.post(
-            "https://openrouter.ai/api/v1/chat/completions",
-            headers={
-                "Authorization": f"Bearer {config.OPENROUTER_API_KEY}",
-                "Content-Type": "application/json",
-            },
-            json={
-                "model": OPENROUTER_MODEL,
-                "messages": messages,
-                "temperature": 0.1,
-                "max_tokens": 1024,
-            },
-            timeout=60,
-        )
-        resp.raise_for_status()
-        return resp.json()["choices"][0]["message"]["content"], None
-    except Exception as exc:
-        reason = _short_error(exc)
-        body = _error_body(exc)
-        logger.warning("OpenRouter (%s) failed: %s%s", OPENROUTER_MODEL, reason,
-                       f" — {body}" if body else "")
-        return None, reason
+        return _ProviderResult(None, "OPENROUTER_API_KEY not configured", permanent=True)
+    # No response_format: Anthropic models have no JSON mode, and OpenRouter's handling
+    # of an unsupported parameter isn't worth risking on the primary provider. Claude
+    # follows the prompt's JSON instruction reliably; _extract_results covers the rest.
+    return _post_chat(
+        "OpenRouter",
+        "https://openrouter.ai/api/v1/chat/completions",
+        config.OPENROUTER_API_KEY,
+        OPENROUTER_MODEL,
+        messages,
+    )
 
 
-def _call_groq(messages: list[dict]) -> tuple[Optional[str], Optional[str]]:
-    """Returns (content, error_reason). On success error_reason is None."""
+def _call_groq(messages: list[dict]) -> _ProviderResult:
     if not config.GROQ_API_KEY:
-        return None, "GROQ_API_KEY not configured"
-    try:
-        resp = requests.post(
-            "https://api.groq.com/openai/v1/chat/completions",
-            headers={
-                "Authorization": f"Bearer {config.GROQ_API_KEY}",
-                "Content-Type": "application/json",
-            },
-            json={
-                "model": GROQ_MODEL,
-                "messages": messages,
-                "temperature": 0.1,
-                "max_tokens": 1024,
-            },
-            timeout=60,
-        )
-        resp.raise_for_status()
-        return resp.json()["choices"][0]["message"]["content"], None
-    except Exception as exc:
-        reason = _short_error(exc)
-        body = _error_body(exc)
-        logger.warning("Groq (%s) failed: %s%s", GROQ_MODEL, reason,
-                       f" — {body}" if body else "")
-        return None, reason
+        return _ProviderResult(None, "GROQ_API_KEY not configured", permanent=True)
+    return _post_chat(
+        "Groq",
+        "https://api.groq.com/openai/v1/chat/completions",
+        config.GROQ_API_KEY,
+        GROQ_MODEL,
+        messages,
+        response_format={"type": "json_object"},
+    )
 
 
 # ── LLM dispatch ──────────────────────────────────────────────────────────────
+
+def _extract_results(parsed: Any) -> Optional[list[dict[str, Any]]]:
+    """Pull the results array out of a parsed response.
+
+    Accepts the documented {"results": [...]} shape, a bare [...] array (what a
+    provider ignoring response_format may still return), or any object carrying
+    exactly one array.
+    """
+    if isinstance(parsed, list):
+        return parsed
+    if isinstance(parsed, dict):
+        results = parsed.get("results")
+        if isinstance(results, list):
+            return results
+        arrays = [v for v in parsed.values() if isinstance(v, list)]
+        if len(arrays) == 1:
+            return arrays[0]
+    return None
+
 
 def _llm_classify(
     batch: list[dict[str, Any]],
@@ -167,7 +310,7 @@ def _llm_classify(
 
     Returns (parsed_results, provider_errors). On success provider_errors is empty;
     on failure it maps each provider label → the reason it failed, so callers can
-    report exactly what went wrong (e.g. {"OpenRouter": "401 Unauthorized"}).
+    report exactly what went wrong (e.g. {"OpenRouter": "402 Payment Required"}).
     """
     messages = [
         {"role": "system", "content": _SYSTEM_PROMPT},
@@ -177,10 +320,20 @@ def _llm_classify(
     provider_errors: dict[str, str] = {}
 
     for label, provider_fn in (("OpenRouter", _call_openrouter), ("Groq", _call_groq)):
-        raw, error = provider_fn(messages)
-        if raw is None:
-            provider_errors[label] = error or "unknown error"
+        if label in _dead_providers:
+            # Already failed on auth/billing this run. Skip the call, but keep recording
+            # the error so the run summary still reflects every batch it affected.
+            provider_errors[label] = _dead_providers[label]
             continue
+
+        result = provider_fn(messages)
+        if result.permanent:
+            _dead_providers[label] = result.error or "unknown error"
+        if result.content is None:
+            provider_errors[label] = result.error or "unknown error"
+            continue
+
+        raw = result.content
         try:
             # Strip markdown code fences if present
             text = raw.strip()
@@ -189,17 +342,22 @@ def _llm_classify(
                 if text.startswith("json"):
                     text = text[4:]
             parsed = json.loads(text.strip())
-            if isinstance(parsed, list):
-                # Return any earlier-provider failures too: if the primary is down
-                # but a fallback saved the batch, we still want that surfaced as an
-                # early warning rather than hidden behind the success.
-                return parsed, provider_errors
-            provider_errors[label] = "response was not a JSON array"
-        except (json.JSONDecodeError, IndexError, KeyError) as exc:
+        except (json.JSONDecodeError, IndexError) as exc:
             provider_errors[label] = f"unparseable response ({type(exc).__name__})"
             logger.warning("%s returned an unparseable response: %s\nRaw: %s",
                            label, exc, raw[:200])
             continue
+
+        results = _extract_results(parsed)
+        if results is None:
+            provider_errors[label] = "response had no results array"
+            logger.warning("%s returned JSON with no results array\nRaw: %s", label, raw[:200])
+            continue
+
+        # Return any earlier-provider failures too: if the primary is down but a
+        # fallback saved the batch, we still want that surfaced as an early warning
+        # rather than hidden behind the success.
+        return results, provider_errors
 
     logger.error(
         "All LLM providers failed for this batch — %s",
@@ -267,6 +425,8 @@ def classify_pending(max_reviews: int = 500) -> dict[str, Any]:
         'provider_errors': dict,   # "Provider: reason" → count, aggregated across batches
     }
     """
+    _reset_run_state()
+
     reviews = supabase_client.get_unclassified_review_ids(limit=max_reviews)
     if not reviews:
         logger.info("No unclassified reviews found")

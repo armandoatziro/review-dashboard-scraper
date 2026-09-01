@@ -92,7 +92,10 @@ def get_unclassified_review_ids(limit: int = 500) -> list[dict[str, Any]]:
         sb.table("reviews")
         .select("id, title, review_text")
         .is_("sentiment", "null")
-        .order("id", desc=True)   # newest first — prioritise new incoming reviews over backlog
+        # Oldest first. Newest-first starves the tail of the backlog: once more than
+        # `limit` reviews are unclassified, the oldest ones fall off every query and
+        # are never retried. FIFO guarantees each review is eventually reached.
+        .order("id", desc=False)
         .limit(limit)
         .execute()
     )
